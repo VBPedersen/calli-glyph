@@ -41,7 +41,7 @@ pub enum BorderStyle {
 impl BorderStyle {
     /// Maps to ratatui's own border-set type at the one place that needs
     /// to know about ratatui's naming for this.
-    pub fn to_ratatui(self) -> ratatui::symbols::border::Set {
+    pub fn to_ratatui(self) -> ratatui::symbols::border::Set<'static> {
         use ratatui::symbols::border;
         match self {
             BorderStyle::Plain => border::PLAIN,

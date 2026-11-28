@@ -221,6 +221,11 @@ fn on_key_event(app: &mut App, key: KeyEvent) {
                 .filter(|a| matches!(a, InputAction::ToggleActiveArea | InputAction::QUIT))
                 .or_else(|| Some(map_modal_key(key)))
         }
+        ActiveArea::Viewer => keymaps
+            .get_editor_action(key.modifiers, key.code)
+            .cloned()
+            .filter(|a| matches!(a, InputAction::ToggleActiveArea | InputAction::QUIT))
+            .or_else(|| Some(map_viewer_key(key))),
     };
     /* app.debug_state
     .log(LogLevel::Trace, format!("Action: {:?}", action));*/
@@ -231,6 +236,15 @@ fn on_key_event(app: &mut App, key: KeyEvent) {
 
 /// Handles the scroll events
 fn on_scroll_events(app: &mut App, mouse_event: MouseEvent) {
+    if app.active_area == ActiveArea::Viewer {
+        let dir = match mouse_event.kind {
+            MouseEventKind::ScrollUp => Direction::Up,
+            MouseEventKind::ScrollDown => Direction::Down,
+            _ => return,
+        };
+        app.process_input_action(InputAction::Viewer(ViewerAction::Scroll(dir)));
+        return;
+    }
     // For now if not editor don't scroll
     if app.active_area != ActiveArea::Editor {
         return;
@@ -266,6 +280,24 @@ fn map_modal_key(key: KeyEvent) -> InputAction {
     })
 }
 
+/// Maps a KeyEvent to a viewer action (arrows/vim keys scroll, Esc/q close).
+pub(crate) fn map_viewer_key(key: KeyEvent) -> InputAction {
+    use ViewerAction::*;
+    let action = match (key.modifiers, key.code) {
+        (KeyModifiers::NONE, KeyCode::Esc | KeyCode::Char('q')) => Close,
+        (KeyModifiers::NONE, KeyCode::Up | KeyCode::Char('k')) => Scroll(Direction::Up),
+        (KeyModifiers::NONE, KeyCode::Down | KeyCode::Char('j')) => Scroll(Direction::Down),
+        (KeyModifiers::NONE, KeyCode::Left | KeyCode::Char('h')) => Scroll(Direction::Left),
+        (KeyModifiers::NONE, KeyCode::Right | KeyCode::Char('l')) => Scroll(Direction::Right),
+        (KeyModifiers::NONE, KeyCode::PageUp) => PageUp,
+        (KeyModifiers::NONE, KeyCode::PageDown) => PageDown,
+        (KeyModifiers::NONE, KeyCode::Home | KeyCode::Char('g')) => Home,
+        (KeyModifiers::NONE, KeyCode::End) | (KeyModifiers::SHIFT, KeyCode::Char('G')) => End,
+        _ => return InputAction::NoOp,
+    };
+    InputAction::Viewer(action)
+}
+
 /// Maps a KeyEvent to a modal action, specifically for modals with ModalInputMode::Text
 fn map_text_key(key: KeyEvent) -> InputAction {
     InputAction::Modal(match (key.modifiers, key.code) {
@@ -287,4 +319,55 @@ fn map_capture_key(key: KeyEvent) -> InputAction {
         (KeyModifiers::NONE, KeyCode::Esc) => ModalAction::Close, // Esc cancels
         (m, code) => ModalAction::Key(code, m),
     })
+}
+
+#[cfg(test)]
+mod viewer_key_tests {
+    use super::*;
+
+    fn key(code: KeyCode, m: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, m)
+    }
+
+    #[test]
+    fn esc_and_q_close() {
+        for k in [KeyCode::Esc, KeyCode::Char('q')] {
+            assert_eq!(
+                map_viewer_key(key(k, KeyModifiers::NONE)),
+                InputAction::Viewer(ViewerAction::Close)
+            );
+        }
+    }
+
+    #[test]
+    fn arrows_and_vim_keys_scroll() {
+        assert_eq!(
+            map_viewer_key(key(KeyCode::Char('j'), KeyModifiers::NONE)),
+            InputAction::Viewer(ViewerAction::Scroll(Direction::Down))
+        );
+        assert_eq!(
+            map_viewer_key(key(KeyCode::Up, KeyModifiers::NONE)),
+            InputAction::Viewer(ViewerAction::Scroll(Direction::Up))
+        );
+    }
+
+    #[test]
+    fn paging_and_jumps() {
+        assert_eq!(
+            map_viewer_key(key(KeyCode::PageDown, KeyModifiers::NONE)),
+            InputAction::Viewer(ViewerAction::PageDown)
+        );
+        assert_eq!(
+            map_viewer_key(key(KeyCode::Char('G'), KeyModifiers::SHIFT)),
+            InputAction::Viewer(ViewerAction::End)
+        );
+    }
+
+    #[test]
+    fn unmapped_keys_are_noop_not_text_input() {
+        assert_eq!(
+            map_viewer_key(key(KeyCode::Char('x'), KeyModifiers::NONE)),
+            InputAction::NoOp
+        );
+    }
 }

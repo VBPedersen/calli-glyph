@@ -23,19 +23,13 @@ pub fn save_command(
         PathBuf::from("untitled")
     };
 
-    let new_content = app.editor.editor_content.join("\n");
     let path_ref = Path::new(&path_buf);
 
     // If flag force is not inputted and file exists and is different, prompt confirmation
     if !flags.contains(&CommandFlag::Force) && path_ref.exists() {
-        let has_changes = app
-            .file_has_changes(new_content.clone(), path_ref)
-            .map_err(|e| {
-                CommandError::ExecutionFailed(format!(
-                    "Failed when checking if file has changes {}",
-                    e
-                ))
-            })?;
+        let has_changes = app.file_has_changes(path_ref).map_err(|e| {
+            CommandError::ExecutionFailed(format!("Failed when checking if file has changes {}", e))
+        })?;
 
         if has_changes && app.popup_result == PopupResult::None {
             let popup = Box::new(ConfirmationPopup::new("Confirm Overwrite of file"));

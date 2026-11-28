@@ -4,14 +4,18 @@ use crate::app_config::{AppLaunchConfig, LaunchTarget};
 use crate::config::settings;
 use crate::config::Config;
 use crate::core::debug::DebugState;
+use crate::core::file_loader::{
+    self, FileKind, LineEnding, LoadOutcome, ViewableKind, DEFAULT_MAX_TEXT_BYTES,
+};
 use crate::core::help_registry::HelpRegistry;
+use crate::core::viewers::{HexViewer, Viewer, ViewerEvent};
 use crate::errors::error::AppError;
 use crate::errors::error::AppError::EditorFailure;
 use crate::errors::plugin_error::PluginError;
 use crate::input::actions::InputAction;
 use crate::input::input::handle_input;
 use crate::language::install::InstallManager;
-use crate::language::lsp::LspMessage;
+use crate::language::lsp::{DiagnosticSeverity, LspMessage};
 use crate::language::manager::LanguageManager;
 use crate::menu::MenuRegistry;
 use crate::plugins::github_auth_plugin::GithubAuthPlugin;
@@ -30,20 +34,21 @@ use crate::ui::modal::settings::SettingsModal;
 use crate::ui::modal::theme_editor::ThemeEditorModal;
 use crate::ui::modal::themes::ThemesModal;
 use crate::ui::modal::Modal;
+use crate::ui::popups::choice_popup::ChoicePopup;
 use crate::ui::popups::confirmation_popup::ConfirmationPopup;
 use crate::ui::popups::error_popup::ErrorPopup;
 use crate::ui::popups::help_popup::HelpPopup;
 use crate::ui::popups::popup::{Popup, PopupResult, PopupType};
+use crate::ui::statusbar::{scroll_pos, selection_label, StatusMode, StatusModel};
 use crate::ui::ui::ui;
 use crate::ui::welcome::{WelcomeAction, WelcomeScreen};
 use color_eyre::Result;
 use crossterm::event;
 use ratatui::layout::Rect;
 use ratatui::{DefaultTerminal, Frame};
+use ratatui_image::picker::Picker;
 use std::collections::VecDeque;
 use std::fs;
-use std::fs::{File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -78,6 +83,8 @@ pub struct App {
     /// ratatui's diff buffer doesn't know the physical screen changed while
     /// suspended, so the next draw needs a forced full redraw.
     pub force_full_redraw: bool,
+    pub viewer: Option<Box<dyn Viewer>>,
+    pub image_picker: Option<Picker>, // set from main after terminal init
 }
 
 pub type OpCallback = Box<dyn FnOnce(&mut App)>;
@@ -97,6 +104,10 @@ pub enum PendingState {
         path: PathBuf,
         jump_to_line: Option<usize>,
     },
+    NonText {
+        path: PathBuf,
+        choices: Vec<NonTextChoice>,
+    },
 }
 
 /// Pending state descriptions for use in debugger and logs
@@ -112,7 +123,45 @@ impl PendingState {
                 Some(l) => format!("Open {} at line {}", path.display(), l + 1),
                 None => format!("Open {}", path.display()),
             },
+            PendingState::NonText { path, .. } => format!("Choose how to open {}", path.display()),
         }
+    }
+}
+
+/// What the user can do with a file that isn't editable text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NonTextChoice {
+    Pdf,
+    Hex,
+    OpenAnyway,
+    External,
+    Cancel,
+}
+
+impl NonTextChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pdf => "View as PDF",
+            Self::Hex => "Open as hex (read-only)",
+            Self::OpenAnyway => "Open as text anyway",
+            Self::External => "Open with system default",
+            Self::Cancel => "Cancel",
+        }
+    }
+
+    /// Options offered for a kind of file. first entry is the default.
+    pub fn for_kind(kind: FileKind) -> Vec<Self> {
+        let mut v = match kind {
+            FileKind::Viewable(ViewableKind::Pdf) if cfg!(feature = "pdf") => vec![Self::Pdf],
+            FileKind::TooLarge { .. } => vec![Self::Hex, Self::OpenAnyway],
+            _ => vec![],
+        };
+        for c in [Self::Hex, Self::External, Self::Cancel] {
+            if !v.contains(&c) {
+                v.push(c);
+            }
+        }
+        v
     }
 }
 
@@ -124,6 +173,7 @@ pub enum ActiveArea {
     Popup,
     DebugConsole,
     Welcome,
+    Viewer,
 }
 
 impl Default for App {
@@ -165,6 +215,8 @@ impl Default for App {
             welcome: None,
             menu: MenuRegistry::new(),
             force_full_redraw: false,
+            viewer: None,
+            image_picker: None,
         };
 
         // Load default plugins
@@ -231,6 +283,8 @@ impl App {
             welcome,
             menu: MenuRegistry::new(),
             force_full_redraw: false,
+            viewer: None,
+            image_picker: None,
         };
 
         // Explicit directory launch: no walk-up.
@@ -388,9 +442,12 @@ impl App {
                     >= Duration::from_millis(self.config.editor.auto_save_delay_ms)
             {
                 if let Some(path) = &self.file_path.clone() {
-                    let _ = self.save_to_path(&*path.clone());
-                    self.content_modified = false;
-                    log_info!("Auto-saved file: {:?}", path);
+                    if let Err(e) = self.save_to_path(&*path.clone()) {
+                        log_warn!("Auto-save failed: {e:?}");
+                    } else {
+                        self.content_modified = false;
+                        log_info!("Auto-saved file: {:?}", path);
+                    }
                 }
                 last_auto_save = Instant::now();
             }
@@ -456,55 +513,21 @@ impl App {
     }
 
     /// Function to read a file to the editor if file path is some.
+    /// Loads the launch file (if any). Never panics: non-text files open the
+    /// choice dialog and unreadable files show an error popup.
     fn read_file_to_editor_if_path_provided(&mut self) {
-        self.editor.editor_content = if let Some(ref path) = self.file_path {
-            log_info!("Attempting to load file : {}", path.display());
-
-            match File::open(path) {
-                Ok(f) => {
-                    let mut buff_read_file = BufReader::new(f);
-                    let mut contents = String::new();
-                    match buff_read_file.read_to_string(&mut contents) {
-                        Ok(_size) => contents.lines().map(String::from).collect(),
-                        Err(err) => {
-                            //if file not found create new
-                            self.running = false;
-                            panic!("Failed to create file '{}': {}", path.display(), err);
-                        }
-                    }
-                }
-                Err(_err) => {
-                    match File::create(path) {
-                        //create file, if ok then return else quit and panic
-                        Ok(_) => {
-                            vec![String::new()] // Return an empty string as the content
-                        }
-                        Err(create_err) => {
-                            self.running = false;
-                            panic!("Failed to create file '{}': {}", path.display(), create_err);
-                        }
-                    }
-                }
-            }
-        } else {
-            vec![String::new()] // Start with an empty editor if no file is provided
+        let Some(path) = self.file_path.clone() else {
+            self.editor.editor_content = vec![String::new()];
+            return;
         };
+        log_info!("Attempting to load file : {}", path.display());
 
-        // activate language manager for file if path is some
-
-        if let Some(ref path) = self.file_path {
-            if path.extension().is_some() {
-                // Load the theme from the root themes directory,
-                // TODO for now uses dark theme, later should load from current theme from thememanager
-                let syntax_theme = self.theme_manager.active().syntax.clone();
-
-                // Activate the language manager
-                self.language.activate_for_file(
-                    path,
-                    Some(syntax_theme),
-                    &self.config.lsp,
-                    &self.config.syntax,
-                );
+        if !self.load_path(&path, None, DEFAULT_MAX_TEXT_BYTES) {
+            // Not loaded: forget the path so a later save can't overwrite a
+            // binary file with an empty buffer.
+            self.file_path = None;
+            if self.editor.editor_content.is_empty() {
+                self.editor.editor_content = vec![String::new()];
             }
         }
     }
@@ -555,6 +578,7 @@ impl App {
                         PopupType::Confirmation => self.handle_confirmation_popup_response(),
                         PopupType::Error => self.handle_error_popup_response(),
                         PopupType::Info => self.handle_info_popup_response(),
+                        PopupType::Choice => self.handle_choice_popup_response(),
                         _ => {}
                     }
                 }
@@ -569,12 +593,21 @@ impl App {
                     self.dispatch_welcome_action(a);
                 }
             }
+            ActiveArea::Viewer => {
+                if let Some(v) = self.viewer.as_mut() {
+                    if v.handle_input(&action) == ViewerEvent::Close {
+                        self.close_viewer();
+                    }
+                }
+            }
         }
     }
 
     /// Helper function to determine which active area should populate the current home area
     fn home_area(&self) -> ActiveArea {
-        if self.welcome.is_some() {
+        if self.viewer.is_some() {
+            ActiveArea::Viewer
+        } else if self.welcome.is_some() {
             ActiveArea::Welcome
         } else {
             ActiveArea::Editor
@@ -687,7 +720,9 @@ impl App {
     ///toggles the active area of the app, between editor and command line
     pub(crate) fn toggle_active_area(&mut self) {
         match self.active_area {
-            ActiveArea::Editor | ActiveArea::Welcome => self.active_area = ActiveArea::CommandLine,
+            ActiveArea::Editor | ActiveArea::Welcome | ActiveArea::Viewer => {
+                self.active_area = ActiveArea::CommandLine
+            }
             ActiveArea::CommandLine => {
                 self.active_area = self.home_area();
             }
@@ -771,9 +806,9 @@ impl App {
             }
             PendingState::OpenFile { path, jump_to_line } => {
                 log_info!("Opening file: {}", path.to_string_lossy());
-                self.load_file_into_editor(&path, jump_to_line);
                 self.popup_result = PopupResult::None;
-                self.close_popup();
+                self.close_popup(); // close before load, loading may open choice popup, closing after would kill it
+                self.load_file_into_editor(&path, jump_to_line);
             }
             _ => {
                 self.popup_result = PopupResult::None;
@@ -782,6 +817,40 @@ impl App {
         }
     }
 
+    /// Called from `process_input_action` for `PopupType::Choice`.
+    pub fn handle_choice_popup_response(&mut self) {
+        let PopupResult::Index(i) = self.popup_result else {
+            return;
+        };
+        self.popup_result = PopupResult::None;
+        self.close_popup(); // close first: the chosen action may open its own popup/viewer
+
+        if !matches!(
+            self.pending_states.front(),
+            Some(PendingState::NonText { .. })
+        ) {
+            return;
+        }
+        let Some(PendingState::NonText { path, choices }) = self.pending_states.pop_front() else {
+            return;
+        };
+        match choices.get(i).copied().unwrap_or(NonTextChoice::Cancel) {
+            NonTextChoice::Hex => match HexViewer::open(&path) {
+                Ok(v) => self.show_viewer(Box::new(v)),
+                Err(e) => self.show_error("Cannot open hex view", e.to_string()),
+            },
+            NonTextChoice::Pdf => self.open_pdf_viewer(&path),
+            NonTextChoice::OpenAnyway => {
+                self.load_path(&path, None, u64::MAX);
+            }
+            NonTextChoice::External => {
+                if let Err(e) = opener::open(&path) {
+                    self.show_error("Cannot open externally", e.to_string());
+                }
+            }
+            NonTextChoice::Cancel => {}
+        }
+    }
     /// Helper method to execute follow-up pending states directly without requiring popup_result
     fn execute_pending_state(&mut self, state: PendingState) {
         match state {
@@ -819,6 +888,45 @@ impl App {
         self.active_area = self.home_area();
     }
 
+    #[cfg(feature = "pdf")]
+    fn open_pdf_viewer(&mut self, path: &Path) {
+        use crate::viewers::paged::{pdf::PdfiumSource, PagedViewer};
+        let picker = self.image_picker.clone().unwrap_or_else(Picker::halfblocks);
+        match PdfiumSource::open(path) {
+            Ok(src) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.show_viewer(Box::new(PagedViewer::new(src, name, picker)));
+            }
+            Err(e) => self.show_error("Cannot open PDF", e),
+        }
+    }
+    #[cfg(not(feature = "pdf"))]
+    fn open_pdf_viewer(&mut self, _path: &Path) {}
+
+    fn show_error(&mut self, title: &str, msg: String) {
+        self.open_popup(Box::new(ErrorPopup::new(
+            title,
+            AppError::InternalError(msg),
+        )));
+    }
+
+    /// Makes `v` the active full-area viewer.
+    fn show_viewer(&mut self, v: Box<dyn Viewer>) {
+        self.viewer = Some(v);
+        self.active_area = ActiveArea::Viewer;
+    }
+
+    /// Closes the viewer. Terminal image protocols leave pixels behind, so force
+    /// a full repaint.
+    fn close_viewer(&mut self) {
+        self.viewer = None;
+        self.force_full_redraw = true;
+        self.active_area = self.home_area();
+    }
+
     //Basic Commands
 
     /// Set running == false, to quit the application.
@@ -836,32 +944,27 @@ impl App {
         }
     }
 
-    ///saves contents to file at path
+    /// Saves the buffer to `path` using the encoding, line ending and trailing
+    /// newline it was loaded with. Refuses when that would corrupt data.
     pub fn save_to_path(&mut self, path: &Path) -> Result<(), AppError> {
-        let new_content = self.editor.editor_content.join("\n");
-
-        let path_ref = Path::new(&path);
-        if let Some(parent) = path_ref.parent() {
-            fs::create_dir_all(parent)?;
+        // Read-only only protects the file it was opened from; "save as" elsewhere is fine.
+        if self.editor.read_only && self.file_path.as_deref() == Some(path) {
+            return Err(AppError::InternalError("Buffer is read-only".into()));
         }
 
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)?;
-        let mut writer = BufWriter::new(file);
-        writer.write_all(new_content.as_bytes())?;
-        writer.flush()?;
+        // Encode first: if it fails nothing has touched the disk.
+        let bytes = file_loader::encode_text(&self.editor.editor_content, &self.editor.meta)
+            .map_err(|e| AppError::InternalError(e.to_string()))?;
 
-        self.file_path = Some(path.to_path_buf()); // optionally update file_path
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, bytes)?;
 
-        // mark saved index on undo tree
+        self.file_path = Some(path.to_path_buf());
+        self.editor.read_only = false; // the new file we just wrote is writable
         self.editor.undo_redo_manager.mark_saved();
-
-        // Notify LSP that the file was saved (triggers re-check in some servers)
         self.language.notify_save();
-
         Ok(())
     }
 
@@ -902,95 +1005,138 @@ impl App {
         }
     }
 
-    /// load a file from `path` into the editor buffer, replacing the
-    /// current content. Activates the language manager for the new file and
-    /// optionally jumps the cursor to `jump_to_line`.
-    ///
-    /// Does **NOT** check for unsaved changes, [`open_file`] is used for the
-    /// user-facing, confirmation-gated flow.
+    /// Loads `path` into the editor (no unsaved-changes check, `open_file` does that).
     pub fn load_file_into_editor(&mut self, path: &PathBuf, jump_to_line: Option<usize>) {
-        let content = match File::open(path) {
-            Ok(f) => {
-                let mut reader = BufReader::new(f);
-                let mut text = String::new();
-                match reader.read_to_string(&mut text) {
-                    Ok(_) => text.lines().map(String::from).collect::<Vec<_>>(),
-                    Err(e) => {
-                        log_warn!("[App] Failed to read file '{}': {}", path.display(), e);
-                        let popup = Box::new(ErrorPopup::new(
-                            "Failed to open file",
-                            AppError::InternalError(e.to_string()),
-                        ));
-                        self.open_popup(popup);
-                        return;
-                    }
+        self.load_path(path, jump_to_line, DEFAULT_MAX_TEXT_BYTES);
+    }
+
+    /// Single load path for CLI launch and `open_file`. Returns true when `path`
+    /// is now in the editor. On failure/non-text the current buffer is untouched.
+    fn load_path(&mut self, path: &Path, jump_to_line: Option<usize>, max_bytes: u64) -> bool {
+        match file_loader::load(path, max_bytes) {
+            Ok(LoadOutcome::Text { loaded, read_only }) => {
+                self.editor
+                    .load_buffer(loaded.lines, loaded.meta, read_only);
+                self.file_path = Some(path.to_path_buf());
+                self.content_modified = false;
+                self.viewer = None;
+                if path.extension().is_some() {
+                    let syntax_theme = self.theme_manager.active().syntax.clone();
+                    self.language.activate_for_file(
+                        path,
+                        Some(syntax_theme),
+                        &self.config.lsp,
+                        &self.config.syntax,
+                    );
                 }
+                if let Some(line) = jump_to_line {
+                    self.editor.jump_to_line(line);
+                }
+                self.dismiss_welcome();
+                log_info!("[App] Opened file: {}", path.display());
+                true
+            }
+            Ok(LoadOutcome::NonText(kind)) => {
+                self.offer_non_text_choices(path.to_path_buf(), kind);
+                false
             }
             Err(e) => {
-                log_warn!("[App] Cannot open file '{}': {}", path.display(), e);
-                let popup = Box::new(ErrorPopup::new(
-                    "File not found",
+                log_warn!("[App] Cannot open '{}': {}", path.display(), e);
+                self.open_popup(Box::new(ErrorPopup::new(
+                    "Failed to open file",
                     AppError::InternalError(e.to_string()),
-                ));
-                self.open_popup(popup);
-                return;
+                )));
+                false
             }
-        };
-
-        // Replace editor content and reset editor state for the new file
-        self.editor.editor_content = if content.is_empty() {
-            vec![String::new()]
-        } else {
-            content
-        };
-        self.editor.cursor.x = 0;
-        self.editor.cursor.y = 0;
-        self.editor.scroll_offset = 0;
-        self.editor.undo_redo_manager.mark_saved(); // fresh file = no unsaved changes
-
-        self.file_path = Some(path.clone());
-        self.content_modified = false;
-
-        // Activate language support for the new file
-        if path.extension().is_some() {
-            let syntax_theme = self.theme_manager.active().syntax.clone();
-            self.language.activate_for_file(
-                path,
-                Some(syntax_theme),
-                &self.config.lsp,
-                &self.config.syntax,
-            );
         }
+    }
 
-        // Optionally jump the cursor to the requested line
-        if let Some(line) = jump_to_line {
-            self.editor.jump_to_line(line);
+    /// Opens the "how do you want to open this?" dialog.
+    fn offer_non_text_choices(&mut self, path: PathBuf, kind: FileKind) {
+        let choices = NonTextChoice::for_kind(kind);
+        let what = match kind {
+            FileKind::Binary => "is a binary file".to_string(),
+            FileKind::Viewable(ViewableKind::Pdf) => "is a PDF".to_string(),
+            FileKind::Viewable(ViewableKind::Image) => "is an image".to_string(),
+            FileKind::TooLarge { bytes } => format!("is large ({} MB)", bytes / 1_048_576),
+            FileKind::Text(_) => "cannot be opened".to_string(),
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let popup = ChoicePopup::new(
+            "Open file",
+            &format!("{name} {what}."),
+            choices.iter().map(|c| c.label().to_string()).collect(),
+        );
+        self.pending_states
+            .push_back(PendingState::NonText { path, choices });
+        self.open_popup(Box::new(popup));
+    }
+
+    /// Snapshot of everything the status bar displays.
+    pub fn status_model(&self) -> StatusModel {
+        if let Some(v) = &self.viewer {
+            return StatusModel {
+                mode: StatusMode::Viewer(v.kind_label().into()),
+                file_name: v.title(),
+                modified: false,
+                errors: 0,
+                warnings: 0,
+                position: None,
+                selection: None,
+                encoding: None,
+                line_ending: None,
+                scroll: None,
+                extra: v.status_hint(),
+            };
         }
-
-        self.dismiss_welcome(); // dismisses the welcome screen if active
-
-        log_info!("[App] Opened file: {}", path.display());
+        let e = &self.editor;
+        let diags = &self.language.diagnostics;
+        let count = |s| diags.iter().filter(|d| d.severity == s).count();
+        let flash = e
+            .read_only_blocked_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(500));
+        StatusModel {
+            mode: if e.read_only {
+                StatusMode::ReadOnly { flash }
+            } else {
+                StatusMode::Edit
+            },
+            file_name: self
+                .file_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "untitled".into()),
+            modified: self.content_modified,
+            errors: count(DiagnosticSeverity::Error),
+            warnings: count(DiagnosticSeverity::Warning),
+            position: Some((e.cursor.y as usize + 1, e.cursor.x as usize + 1)),
+            selection: match (e.text_selection_start, e.text_selection_end) {
+                (Some(s), Some(en)) => selection_label(s, en),
+                _ => None,
+            },
+            encoding: Some(e.meta.encoding.label().to_string()),
+            line_ending: Some(match e.meta.line_ending {
+                LineEnding::Lf => "LF",
+                LineEnding::CrLf => "CRLF",
+            }),
+            scroll: Some(scroll_pos(e.cursor.y as usize, e.editor_content.len())),
+            extra: self.debug_state.enabled.then(|| {
+                format!(
+                    "X{} Y{} vis{} off{}",
+                    e.cursor.x, e.cursor.y, e.visual_cursor_x, e.scroll_offset
+                )
+            }),
+        }
     }
 
     ///checks if file has changes and returns boolean
-    pub(crate) fn file_has_changes(
-        &self,
-        editor_content: String,
-        file_path: &Path,
-    ) -> Result<bool> {
-        let file = File::open(file_path)?;
-        let mut buff_read_file = BufReader::new(file);
-        let mut read_file_contents = String::new();
-
-        buff_read_file
-            .read_to_string(&mut read_file_contents)
-            .expect("TODO: panic message");
-        // If file has changes, return true else return false
-        if !read_file_contents.eq(&editor_content) {
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+    pub(crate) fn file_has_changes(&self, file_path: &Path) -> Result<bool> {
+        let ours = file_loader::encode_text(&self.editor.editor_content, &self.editor.meta)
+            .map_err(|e| color_eyre::eyre::eyre!(e.to_string()))?;
+        Ok(fs::read(file_path)? != ours)
     }
 
     // THEME

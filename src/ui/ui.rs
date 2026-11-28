@@ -1,10 +1,11 @@
 use crate::config::EditorConfig;
 use crate::core::app::{ActiveArea, App};
 use crate::core::cursor::CursorPosition;
-use crate::language::lsp::{Diagnostic, DiagnosticSeverity};
+use crate::language::lsp::DiagnosticSeverity;
 use crate::theme::UiTheme;
 use crate::ui::debug;
-use ratatui::layout::{Alignment, Position, Rect};
+use crate::ui::statusbar::status_line;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::Paragraph;
@@ -15,7 +16,6 @@ use ratatui::{
 };
 use std::default::Default;
 use std::ops::Range;
-use std::path::PathBuf;
 use std::vec;
 
 pub fn ui(frame: &mut Frame, app: &mut App) {
@@ -142,30 +142,15 @@ fn render_editor_ui(frame: &mut Frame, app: &mut App) {
     );
 
     let command_input: String = app.command_line.input.to_string();
-    let file_name_optional: Option<PathBuf> = app.file_path.clone();
-    let file_to_use = if let Some(file) = file_name_optional {
-        file.to_str().unwrap().to_string()
-    } else {
-        "untitled".to_string()
-    };
 
     //render widgets : infobar, editor side, editor and command line
 
     // Render status/info bar if enabled
     if let Some(status_area) = status_bar_area {
+        let model = app.status_model();
         frame.render_widget(
-            info_bar(
-                file_to_use,
-                app.editor.cursor.x,
-                app.editor.cursor.y,
-                app.editor.visual_cursor_x,
-                app.editor.scroll_offset,
-                app.editor.text_selection_start,
-                app.editor.text_selection_end,
-                app.content_modified,
-                app.language.diagnostics.clone(),
-                &theme,
-            ),
+            Paragraph::new(status_line(&model, &theme, status_area.width))
+                .style(theme.status_bar_style()),
             status_area,
         );
     }
@@ -205,6 +190,11 @@ fn render_editor_ui(frame: &mut Frame, app: &mut App) {
     if let Some(welcome) = &app.welcome {
         frame.render_widget(ratatui::widgets::Clear, editor_area);
         welcome.render(frame, &theme, editor_area);
+    }
+
+    if let Some(viewer) = app.viewer.as_mut() {
+        frame.render_widget(ratatui::widgets::Clear, editor_area);
+        viewer.render(frame, editor_area, &theme);
     }
 
     // Render command line
@@ -265,74 +255,6 @@ pub fn centered_rect(percent_width: u16, percent_height: u16, area: Rect) -> Rec
 }
 
 //COMPONENTS
-#[allow(clippy::too_many_arguments)]
-fn info_bar<'a>(
-    file_name: String,
-    cursor_x: i16,
-    cursor_y: i16,
-    visual_x: i16,
-    scroll_offset: i16,
-    selection_start: Option<CursorPosition>,
-    selection_end: Option<CursorPosition>,
-    is_content_modified: bool,
-    diagnostics: Vec<Diagnostic>,
-    theme: &UiTheme,
-) -> Paragraph<'a> {
-    let modified_indicator = if is_content_modified { "[+]" } else { "" };
-
-    let selection_cursor_info = if selection_start.is_some() && selection_end.is_some() {
-        let start = selection_start.unwrap();
-        let end = selection_end.unwrap();
-        format!(" | Sel: ({},{}) → ({},{})", start.x, start.y, end.x, end.y)
-    } else {
-        String::new()
-    };
-
-    let (errors, warnings) = (
-        diagnostics
-            .iter()
-            .filter(|d| d.severity == DiagnosticSeverity::Error)
-            .count(),
-        diagnostics
-            .iter()
-            .filter(|d| d.severity == DiagnosticSeverity::Warning)
-            .count(),
-    );
-
-    let line = Line::from(vec![
-        Span::styled(
-            format!(" ●{} ◆{}", errors, warnings),
-            if errors > 0 {
-                Style::default().fg(theme.severity_color(DiagnosticSeverity::Error))
-            } else if warnings > 0 {
-                Style::default().fg(theme.severity_color(DiagnosticSeverity::Warning))
-            } else {
-                Style::default().fg(theme.hint_text())
-            },
-        ),
-        Span::styled(modified_indicator, Style::default().fg(theme.foreground())),
-        Span::styled(file_name, Style::default().fg(theme.accent_cyan())),
-        Span::raw(" - "), // Separator
-        Span::styled(
-            format!(
-                "Cursor (X{}:Y{}) (VisX: {}), ScrollOff({})",
-                cursor_x, cursor_y, visual_x, scroll_offset
-            ),
-            Style::default().fg(theme.accent_magenta()),
-        ),
-        Span::styled(
-            selection_cursor_info,
-            Style::default().fg(theme.severity_color(DiagnosticSeverity::Warning)),
-        ),
-    ]);
-
-    Paragraph::new("").block(
-        Block::default()
-            .title(line)
-            .title_alignment(Alignment::Center)
-            .style(theme.status_bar_style()),
-    )
-}
 
 ///generates a side bar for line nr display as well as displaying line overflow if existing
 #[allow(clippy::too_many_arguments)]

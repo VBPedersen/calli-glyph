@@ -16,6 +16,7 @@ pub enum InputAction {
     Popup(PopupAction),
     Debug(DebugAction),
     Modal(ModalAction),
+    Viewer(ViewerAction),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +91,17 @@ pub enum ModalAction {
     Backspace,
     // Produced only in ModalInputMode::CaptureKey
     Key(KeyCode, KeyModifiers),
+}
+
+/// Input understood by full-area viewers (hex, PDF, image).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewerAction {
+    Close,
+    Scroll(Direction),
+    PageUp,
+    PageDown,
+    Home,
+    End,
 }
 
 ///direction enum to use in action enum values

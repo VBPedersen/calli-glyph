@@ -4,4 +4,6 @@ pub mod command_line;
 pub mod cursor;
 pub mod debug;
 pub mod editor;
+pub mod file_loader;
 pub mod help_registry;
+pub mod viewers;

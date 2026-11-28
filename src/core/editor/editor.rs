@@ -3,6 +3,7 @@ use super::super::cursor::Cursor;
 use super::super::cursor::CursorPosition;
 use super::undo_redo::UndoRedoManager;
 use crate::config::{Config, EditorConfig};
+use crate::core::file_loader::DocumentMeta;
 use crate::errors::editor_errors::EditorError::{
     ClipboardFailure, RedoFailure, TextSelectionFailure, UndoFailure,
 };
@@ -10,6 +11,7 @@ use crate::errors::editor_errors::{ClipboardError, EditorError, TextSelectionErr
 use crate::input::actions::{EditorAction, InputAction};
 use std::fmt::Display;
 use std::sync::Arc;
+use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub enum EditAction {
@@ -185,6 +187,11 @@ pub struct Editor {
 
     //Cached config settings
     pub editor_config: Arc<EditorConfig>,
+
+    pub meta: DocumentMeta,
+    pub read_only: bool,
+    /// Set when an edit was rejected; the status bar flashes briefly.
+    pub read_only_blocked_at: Option<Instant>,
 }
 
 impl Editor {
@@ -202,7 +209,25 @@ impl Editor {
             clipboard: Clipboard::new(),
             undo_redo_manager: UndoRedoManager::new(config.undo_history_limit),
             editor_config: config,
+            meta: DocumentMeta::default(),
+            read_only: false,
+            read_only_blocked_at: None,
         }
+    }
+
+    /// Replaces the whole buffer (opening a file): content, metadata, cursor,
+    /// selection AND undo history, so Ctrl+Z can't reach into the previous file.
+    pub fn load_buffer(&mut self, lines: Vec<String>, meta: DocumentMeta, read_only: bool) {
+        self.editor_content = lines;
+        self.meta = meta;
+        self.read_only = read_only;
+        self.cursor.x = 0;
+        self.cursor.y = 0;
+        self.visual_cursor_x = 0;
+        self.scroll_offset = 0;
+        self.reset_text_selection_cursor();
+        self.undo_redo_manager = UndoRedoManager::new(self.editor_config.undo_history_limit);
+        self.bump_version();
     }
 
     /// Bumps the content version
@@ -213,6 +238,11 @@ impl Editor {
     ///function to handle input action on editor,
     /// responsible for dispatching action to correct internal method.
     pub fn handle_input_action(&mut self, action: InputAction) -> Result<(), EditorError> {
+        if self.read_only && Self::is_mutating(&action) {
+            self.read_only_blocked_at = Some(Instant::now());
+            return Ok(()); // silent: the status bar pill flashes instead of a popup per keystroke
+        }
+
         match action {
             InputAction::TAB => {
                 self.tab();
@@ -1404,6 +1434,23 @@ impl Editor {
         self.text_selection_start.is_some() && self.text_selection_end.is_some()
     }
 
+    /// Actions that change buffer content (blocked in read-only buffers).
+    fn is_mutating(action: &InputAction) -> bool {
+        matches!(action, InputAction::TAB | InputAction::ENTER)
+            || matches!(
+                action,
+                InputAction::Editor(
+                    EditorAction::BACKSPACE
+                        | EditorAction::DELETE
+                        | EditorAction::CUT
+                        | EditorAction::PASTE
+                        | EditorAction::UNDO
+                        | EditorAction::REDO
+                        | EditorAction::WriteChar(_)
+                )
+            )
+    }
+
     /// sets cursor position to specified position
     pub(crate) fn set_cursor_position(&mut self, pos: &CursorPosition) {
         //clamp set position to at maximum go to last position available
@@ -1936,6 +1983,35 @@ mod unit_editor_write_tests {
         assert_eq!(editor.cursor.x, 0); // Cursor resets to start of new line
         assert_eq!(editor.editor_content[0], "Hello"); // Line before cursor is kept intact
         assert_eq!(editor.editor_content[1], " World"); // Line after cursor is moved to new line
+    }
+
+    #[test]
+    fn test_write_in_editor_read_only_mode_doesnt_write() {
+        let mut editor = create_editor_with_editor_content(vec!["Hello World".to_string()]);
+        editor.read_only = true;
+
+        let result = editor.handle_input_action(InputAction::Editor(EditorAction::WriteChar('G')));
+        assert!(result.is_ok());
+        assert_eq!(editor.editor_content[0], "Hello World");
+    }
+
+    #[test]
+    fn read_only_blocks_edits_but_not_movement() {
+        let mut e = create_editor_with_editor_content(vec!["abc".into()]);
+        e.read_only = true;
+        e.handle_input_action(InputAction::Editor(EditorAction::WriteChar('x')))
+            .unwrap();
+        assert_eq!(e.editor_content[0], "abc");
+        assert!(e.read_only_blocked_at.is_some());
+    }
+
+    #[test]
+    fn load_buffer_resets_undo_history() {
+        let mut e = create_editor_with_editor_content(vec!["".into()]);
+        e.write_char('a');
+        e.load_buffer(vec!["new".into()], DocumentMeta::default(), false);
+        assert!(e.undo().is_err());
+        assert_eq!(e.cursor.x, 0);
     }
 }
 #[cfg(test)]

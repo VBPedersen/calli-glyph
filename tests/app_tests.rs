@@ -186,4 +186,88 @@ mod integration_app_tests {
 
         fs::remove_file(temp_file_path).unwrap(); // Clean up
     }
+
+    #[test]
+    fn test_open_then_save_preserves_crlf_and_trailing_newline() {
+        let tmp = NamedTempFile::new().unwrap();
+        fs::write(tmp.path(), b"a\r\nb\r\n").unwrap();
+
+        let mut app = create_app();
+        app.open_file(tmp.path().to_path_buf(), None);
+        assert_eq!(app.editor.editor_content, vec!["a", "b"]);
+
+        app.save_to_path(tmp.path()).unwrap();
+        assert_eq!(fs::read(tmp.path()).unwrap(), b"a\r\nb\r\n");
+    }
+
+    #[test]
+    fn test_open_binary_offers_choice_and_keeps_buffer_untouched() {
+        let tmp = NamedTempFile::new().unwrap();
+        fs::write(tmp.path(), [0u8, 1, 2, 3]).unwrap();
+
+        let mut app = create_app();
+        app.open_file(tmp.path().to_path_buf(), None);
+
+        assert!(app.popup.is_some());
+        assert!(matches!(
+            app.pending_states.front(),
+            Some(PendingState::NonText { .. })
+        ));
+        assert!(app.file_path.is_none()); // never adopt a path we can't save to
+    }
+
+    #[test]
+    fn test_choice_cancel_clears_state_without_viewer() {
+        let mut app = create_app();
+        app.pending_states.push_back(PendingState::NonText {
+            path: PathBuf::from("x"),
+            choices: vec![NonTextChoice::Hex, NonTextChoice::Cancel],
+        });
+        app.popup_result = PopupResult::Index(1);
+
+        app.handle_choice_popup_response();
+
+        assert!(app.pending_states.is_empty());
+        assert!(app.viewer.is_none());
+    }
+
+    #[test]
+    fn test_choice_hex_opens_viewer() {
+        let tmp = NamedTempFile::new().unwrap();
+        fs::write(tmp.path(), [0u8; 64]).unwrap();
+        let mut app = create_app();
+        app.pending_states.push_back(PendingState::NonText {
+            path: tmp.path().to_path_buf(),
+            choices: vec![NonTextChoice::Hex, NonTextChoice::Cancel],
+        });
+        app.popup_result = PopupResult::Index(0);
+
+        app.handle_choice_popup_response();
+
+        assert!(app.viewer.is_some());
+        assert_eq!(app.active_area, ActiveArea::Viewer);
+    }
+
+    #[test]
+    fn test_save_refused_for_read_only_buffer_at_same_path() {
+        let tmp = NamedTempFile::new().unwrap();
+        let mut app = create_app_with_editor_content(vec!["x".to_string()]);
+        app.file_path = Some(tmp.path().to_path_buf());
+        app.editor.read_only = true;
+
+        assert!(app.save_to_path(tmp.path()).is_err());
+        assert_eq!(fs::read(tmp.path()).unwrap(), b""); // untouched
+    }
+
+    #[test]
+    fn test_save_unmappable_chars_is_refused_and_file_untouched() {
+        let tmp = NamedTempFile::new().unwrap();
+        fs::write(tmp.path(), b"caf\xE9\n").unwrap(); // Latin-1
+        let mut app = create_app();
+        app.open_file(tmp.path().to_path_buf(), None);
+        app.editor.editor_content = vec!["😎".to_string()];
+
+        assert!(app.save_to_path(tmp.path()).is_err());
+        assert_eq!(fs::read(tmp.path()).unwrap(), b"caf\xE9\n");
+    }
 }

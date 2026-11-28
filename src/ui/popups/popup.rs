@@ -31,11 +31,13 @@ pub enum PopupResult {
     Bool(bool),
     String(String),
     Affirmed,
+    Index(usize),
 }
 
 pub enum PopupType {
     None,
     Confirmation,
+    Choice,
     Warning,
     Error,
     Info,
