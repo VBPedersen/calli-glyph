@@ -890,7 +890,7 @@ impl App {
 
     #[cfg(feature = "pdf")]
     fn open_pdf_viewer(&mut self, path: &Path) {
-        use crate::viewers::paged::{pdf::PdfiumSource, PagedViewer};
+        use crate::core::viewers::paged::{pdf::PdfiumSource, PagedViewer};
         let picker = self.image_picker.clone().unwrap_or_else(Picker::halfblocks);
         match PdfiumSource::open(path) {
             Ok(src) => {
